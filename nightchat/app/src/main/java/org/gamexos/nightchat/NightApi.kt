@@ -1,0 +1,144 @@
+package org.gamexos.nightchat
+
+import org.json.JSONObject
+import org.json.JSONArray
+import java.net.URL
+import javax.net.ssl.HttpsURLConnection
+import java.util.UUID
+
+internal class NightApi(private val vault: SessionVault? = null) {
+ private val base = "https://kkzgkqxxnyqmkxeisgtm.supabase.co"
+ private val key = "sb_publishable_i84E858hDTfwcM3-y8pJ7A_alWeOIHV"
+ private var token: String? = null
+ private var refreshToken: String? = null
+ private var expiresAt = 0L
+ var userId: String? = null
+  private set
+ private fun request(path: String, body: JSONObject? = null): String {
+  val c = URL(base + path).openConnection() as HttpsURLConnection
+  try {
+   c.connectTimeout = 15000
+   c.readTimeout = 15000
+   c.instanceFollowRedirects = false
+   c.setRequestProperty("apikey", key)
+   c.useCaches = false
+   c.setRequestProperty("Cache-Control", "no-store")
+   // Auth endpoints must not receive an expired access token during refresh.
+   if (path.startsWith("/rest/v1/") || path.startsWith("/auth/v1/logout") || path == "/auth/v1/user") {
+    c.setRequestProperty("Authorization", "Bearer " + checkNotNull(token))
+   }
+   if (body != null) {
+    c.requestMethod = "POST"
+    c.doOutput = true
+    c.setRequestProperty("Content-Type", "application/json")
+    c.outputStream.use { it.write(body.toString().toByteArray(Charsets.UTF_8)) }
+   }
+   val status = c.responseCode
+   check(status in 200..299) { "Server request failed ($status)" }
+   return c.inputStream.bufferedReader().use { it.readText() }
+  } finally { c.disconnect() }
+ }
+ @Synchronized
+ fun requestCode(email: String, createAccount: Boolean = false) {
+  signOut()
+  request("/auth/v1/otp", JSONObject().put("email",email).put("create_user",createAccount))
+ }
+ @Synchronized
+ fun verifyCode(email: String, code: String) {
+  require(code.matches(Regex("[0-9]{6}")))
+  signOut()
+  val result = JSONObject(request("/auth/v1/verify", JSONObject().put("email",email).put("token",code).put("type","email")))
+  acceptSession(result)
+ }
+ @Synchronized
+ fun signIn(email: String, password: String) {
+  signOut()
+  val result = JSONObject(request("/auth/v1/token?grant_type=password", JSONObject().put("email",email).put("password",password)))
+  acceptSession(result)
+ }
+ private fun acceptSession(result: JSONObject) {
+  val id = UUID.fromString(result.getJSONObject("user").getString("id")).toString()
+  val access = result.getString("access_token")
+  val refresh = result.getString("refresh_token")
+  val lifetime = result.getLong("expires_in")
+  require(access.isNotBlank() && refresh.isNotBlank() && lifetime in 1..604800)
+  check(userId == null || userId == id)
+  vault?.save(JSONObject().put("user_id", id).put("refresh_token", refresh).toString())
+  token = access
+  refreshToken = refresh
+  expiresAt = android.os.SystemClock.elapsedRealtime() + lifetime * 1000
+  userId = id
+ }
+ private fun ensureSession() {
+  checkNotNull(token)
+  if (android.os.SystemClock.elapsedRealtime() >= expiresAt - 60000) {
+   val refresh = checkNotNull(refreshToken)
+   acceptSession(JSONObject(request("/auth/v1/token?grant_type=refresh_token", JSONObject().put("refresh_token", refresh))))
+  }
+ }
+ @Synchronized
+ fun signOut() {
+  token = null; refreshToken = null; expiresAt = 0L; userId = null
+  vault?.clear()
+ }
+ @Synchronized
+ fun restoreSession(): Boolean {
+  try {
+   val saved = vault?.read() ?: return false
+   val data = JSONObject(saved)
+   userId = UUID.fromString(data.getString("user_id")).toString()
+   val refresh = data.getString("refresh_token")
+   require(refresh.isNotBlank())
+   acceptSession(JSONObject(request("/auth/v1/token?grant_type=refresh_token", JSONObject().put("refresh_token", refresh))))
+   return true
+  } catch (e: Exception) {
+   signOut()
+   throw e
+  }
+ }
+ @Synchronized
+ fun revokeSession() {
+  try {
+   if (token != null) {
+    ensureSession()
+    request("/auth/v1/logout?scope=local", JSONObject())
+   }
+  } finally {
+   signOut()
+  }
+ }
+ @Synchronized
+ fun accountEmail(): String {
+  ensureSession()
+  val account = JSONObject(request("/auth/v1/user"))
+  check(UUID.fromString(account.getString("id")).toString() == userId)
+  return account.getString("email")
+ }
+ @Synchronized
+ fun contacts(): JSONArray {
+  ensureSession()
+  val uid = UUID.fromString(checkNotNull(userId)).toString()
+  return JSONArray(request("/rest/v1/contacts?accepted=eq.true&or=(sender_id.eq.$uid,recipient_id.eq.$uid)&select=id,sender_id,recipient_id"))
+ }
+ private fun requireAcceptedContact(contact: String): String {
+  val id = UUID.fromString(contact).toString()
+  val uid = UUID.fromString(checkNotNull(userId)).toString()
+  val rows = JSONArray(request("/rest/v1/contacts?id=eq.$id&accepted=eq.true&or=(sender_id.eq.$uid,recipient_id.eq.$uid)&select=id,sender_id,recipient_id,accepted&limit=2"))
+  check(rows.length() == 1) { "Contact is not available" }
+  val row = rows.getJSONObject(0)
+  check(row.getString("id") == id && row.getBoolean("accepted") && (row.getString("sender_id") == uid || row.getString("recipient_id") == uid)) { "Contact is not available" }
+  return id
+ }
+ @Synchronized
+ fun messages(contact: String): JSONArray {
+  ensureSession()
+  val id = requireAcceptedContact(contact)
+  return JSONArray(request("/rest/v1/messages?contact_id=eq.$id&select=id,sender_id,body,created_at&order=created_at.desc&limit=100"))
+ }
+ @Synchronized
+ fun send(contact: String, body: String) {
+  require(body.isNotBlank() && body.length <= 2000)
+  ensureSession()
+  request("/rest/v1/messages", JSONObject().put("contact_id",requireAcceptedContact(contact)).put("sender_id",checkNotNull(userId)).put("body",body))
+ }
+}
